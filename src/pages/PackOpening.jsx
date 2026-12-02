@@ -73,11 +73,15 @@ export default function PackOpening() {
       const newPack = buildPack(cards, selectedSet.id, selectedSet.name);
       const value = newPack.reduce((s, c) => s + getCardPrice(c), 0);
       setChaseIds(getChaseCardIds(cards));
-      await base44.entities.PackHistory.create({
-        set_id: selectedSet.id, set_name: selectedSet.name,
-        cards: newPack.map((c) => ({ card_id: c.id, name: c.name, image: c.images?.small, rarity: c.rarity, price: getCardPrice(c) })),
-        total_value: value, opened_date: new Date().toISOString(),
-      });
+      // Recording history is best-effort: a visitor who isn't signed in (the app
+      // is public) has no account to attach it to and must still open the pack.
+      try {
+        await base44.entities.PackHistory.create({
+          set_id: selectedSet.id, set_name: selectedSet.name,
+          cards: newPack.map((c) => ({ card_id: c.id, name: c.name, image: c.images?.small, rarity: c.rarity, price: getCardPrice(c) })),
+          total_value: value, opened_date: new Date().toISOString(),
+        });
+      } catch {}
       setPack(newPack);
       loadHistory();
     } catch { toast({ title: "Failed to open pack", variant: "destructive" }); }

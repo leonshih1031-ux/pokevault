@@ -98,13 +98,27 @@ async function fetchJson(url, { timeoutMs = 15000, retries = 5 } = {}) {
 export async function getSets() {
   const cached = cacheGet("pk_sets", 7 * 24 * 3600 * 1000);
   if (cached) return cached;
+  // Direct fetch first (each visitor has their own API quota), then the
+  // server-side function as a fallback when the browser request is refused.
+  let sets = null;
   const json = await fetchJson(`${BASE}/sets?orderBy=-releaseDate&pageSize=100`);
-  if (!json) {
+  if (json?.data?.length) {
+    sets = json.data;
+  } else {
+    try {
+      const { base44 } = await import("@/api/base44Client");
+      const res = await base44.functions.invoke("fetchPokemonSets", {});
+      const list = res?.data?.sets;
+      if (Array.isArray(list) && list.length) sets = list;
+    } catch {}
+  }
+
+  if (!sets) {
     const stale = cacheAny("pk_sets");
     if (stale) return stale;
     return []; // never throw — callers degrade gracefully with an empty list
   }
-  const filtered = json.data.filter((s) => {
+  const filtered = sets.filter((s) => {
     if (HIDDEN_SET_IDS.has(s.id)) return false;
     if (/\benergies\b/i.test(s.name)) return false; // hide bulk energy promo sets
     return true;
@@ -166,15 +180,8 @@ export async function getSetCards(setId) {
   const cached = cacheGet(key, 24 * 3600 * 1000);
   if (cached) return cached;
 
-  // Try the backend function first — it uses an API key (if configured) for
-  // 10,000 req/day vs 100 without, and the server's IP may not be rate-limited.
-  try {
-    const { base44 } = await import("@/api/base44Client");
-    const res = await base44.functions.invoke("fetchPokemonSetCards", { set_id: setId });
-    if (res?.cards?.length) { cachePut(key, res.cards); return res.cards; }
-  } catch {}
-
-  // Fallback: direct API call with generous retries and exponential backoff.
+  // Direct API call first with generous retries and exponential backoff — each
+  // visitor has their own API quota, so this is the fastest reliable path.
   const ids = [setId, ...(SET_EXTRAS[setId] || [])];
   let all = [];
   for (const id of ids) {
@@ -195,6 +202,15 @@ export async function getSetCards(setId) {
     }
   }
   if (all.length) { cachePut(key, all); return all; }
+
+  // Server-side fallback when the browser request was refused (rate limit).
+  try {
+    const { base44 } = await import("@/api/base44Client");
+    const res = await base44.functions.invoke("fetchPokemonSetCards", { set_id: setId });
+    const cards = res?.data?.cards;
+    if (cards?.length) { cachePut(key, cards); return cards; }
+  } catch {}
+
   const stale = cacheAny(key);
   return stale || all;
 }
