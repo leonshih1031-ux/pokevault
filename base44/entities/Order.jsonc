@@ -60,6 +60,11 @@
     "stripe_session_id": {
       "type": "string"
     },
+    "paid_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Set once by the Stripe webhook when the payment is confirmed. Used as the payment idempotency marker."
+    },
     "notes": {
       "type": "string"
     }

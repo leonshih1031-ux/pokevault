@@ -95,6 +95,15 @@
       ],
       "default": "active"
     },
+    "reserved_by_order": {
+      "type": "string",
+      "description": "Order currently holding this card while the buyer pays. Set only by the checkout function."
+    },
+    "reserved_until": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the current hold expires, so an abandoned checkout frees the card again."
+    },
     "location": {
       "type": "string"
     },

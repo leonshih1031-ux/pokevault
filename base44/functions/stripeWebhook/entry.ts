@@ -49,21 +49,38 @@ export default async function(req) {
       const secretKey = Deno.env.get('STRIPE_SECRET_KEY');
       const appId = Deno.env.get('BASE44_APP_ID');
 
-      // Idempotency: if the order is already paid, this is a duplicate webhook
-      // delivery from Stripe — skip transfers and listing updates to avoid
-      // double-paying sellers.
+      // Idempotency is keyed off the recorded payment (paid_at), not the order
+      // status, because the status is also written by app code (shipment
+      // updates) and must never be able to suppress a real payment.
       const existingOrder = await base44.asServiceRole.entities.Order.get(orderId);
-      if (existingOrder?.status === 'paid' || existingOrder?.status === 'shipped' || existingOrder?.status === 'delivered') {
+      if (existingOrder?.paid_at) {
         return Response.json({ received: true, duplicate: true });
       }
 
       // Update order status to paid
-      await base44.asServiceRole.entities.Order.update(orderId, { status: 'paid' });
+      await base44.asServiceRole.entities.Order.update(orderId, {
+        status: 'paid',
+        paid_at: new Date().toISOString(),
+      });
 
       // Get order items to calculate per-seller transfer amounts
       const orderItems = await base44.asServiceRole.entities.OrderItem.filter({ order_id: orderId });
+
+      // A card an earlier order already bought must not be paid out a second
+      // time — that would transfer the seller the same card's price twice.
+      const alreadySold = new Set();
+      for (const item of orderItems) {
+        if (!item.listing_id) continue;
+        const listing = await base44.asServiceRole.entities.MarketplaceListing.get(item.listing_id).catch(() => null);
+        if (listing?.status === 'sold') alreadySold.add(item.listing_id);
+      }
+
       const sellerTotals = {};
       for (const item of orderItems) {
+        if (item.listing_id && alreadySold.has(item.listing_id)) {
+          console.error(`Order ${orderId}: listing ${item.listing_id} was already sold by another order — skipping payout`);
+          continue;
+        }
         // Fee comes from the server-side constant, never from the stored
         // per-item value, so a seller can never be paid more than was charged.
         const cardPrice = toCents(item.asking_price);
@@ -107,11 +124,14 @@ export default async function(req) {
         }
       }
 
-      // Mark all purchased listings as sold
+      // Mark all purchased listings as sold and release their checkout hold
       for (const item of orderItems) {
-        if (item.listing_id) {
-          await base44.asServiceRole.entities.MarketplaceListing.update(item.listing_id, { status: 'sold' });
-        }
+        if (!item.listing_id || alreadySold.has(item.listing_id)) continue;
+        await base44.asServiceRole.entities.MarketplaceListing.update(item.listing_id, {
+          status: 'sold',
+          reserved_by_order: null,
+          reserved_until: null,
+        });
       }
 
       console.log(`Order ${orderId} paid — ${orderItems.length} items, transfers created for ${Object.keys(sellerTotals).length} seller(s)`);

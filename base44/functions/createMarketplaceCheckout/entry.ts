@@ -3,24 +3,75 @@
 // After payment, the webhook marks the order as paid, transfers funds to each
 // seller's connected Stripe account, and marks listings as sold.
 //
+// Every listing is atomically held for the order before payment, so two buyers
+// can never both check out (and pay for) the same card.
+//
 // Input:  { listing_ids: string[], shipping: { name, email, country, address, city, state, postal_code, phone }, shipping_company: string, notes?: string }
 // Output: { url: string, session_id: string, order_id: string }
 
 import { createClientFromRequest } from 'npm:@base44/sdk@0.8.40';
 import { PLATFORM_FEE_PERCENT, toCents, platformFeeCents } from '../../shared/marketplaceFees.ts';
 
+// How long a card is held for one buyer while they pay. An abandoned checkout
+// frees itself after this instead of locking the card forever.
+const RESERVATION_MS = 30 * 60 * 1000;
+
+// Take the hold on a listing. The conditional update is a single database
+// operation, so of two buyers racing for the same card only one matches an
+// unreserved listing; the other's update changes nothing. Re-reading confirms
+// which order actually owns the hold.
+async function reserveListing(base44, listingId, orderId) {
+  const nowIso = new Date().toISOString();
+  const untilIso = new Date(Date.now() + RESERVATION_MS).toISOString();
+
+  await base44.asServiceRole.entities.MarketplaceListing.updateMany(
+    {
+      id: listingId,
+      status: 'active',
+      $or: [
+        { reserved_by_order: orderId },
+        { reserved_until: null },
+        { reserved_until: { $exists: false } },
+        { reserved_until: { $lt: nowIso } },
+      ],
+    },
+    { $set: { reserved_by_order: orderId, reserved_until: untilIso } }
+  );
+
+  const fresh = await base44.asServiceRole.entities.MarketplaceListing.get(listingId).catch(() => null);
+  if (fresh?.status === 'active' && fresh?.reserved_by_order === orderId) return fresh;
+  return null;
+}
+
+async function releaseListings(base44, listingIds, orderId) {
+  for (const id of listingIds) {
+    try {
+      await base44.asServiceRole.entities.MarketplaceListing.updateMany(
+        { id, status: 'active', reserved_by_order: orderId },
+        { $set: { reserved_by_order: null, reserved_until: null } }
+      );
+    } catch (e) {
+      console.error('releaseListing failed for', id, e?.message);
+    }
+  }
+}
+
 export default async function(req) {
+  const base44 = createClientFromRequest(req);
+  const reservedIds = [];
+  let orderId = null;
+
   try {
-    const base44 = createClientFromRequest(req);
     const user = await base44.auth.me();
     if (!user) return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
     const body = await req.json().catch(() => ({}));
-    const listingIds = body?.listing_ids;
+    // De-duplicate: the same listing submitted twice must never be charged twice.
+    const listingIds = Array.isArray(body?.listing_ids) ? [...new Set(body.listing_ids)] : [];
     const shipping = body?.shipping;
     const shippingCompany = body?.shipping_company;
 
-    if (!Array.isArray(listingIds) || listingIds.length === 0)
+    if (listingIds.length === 0)
       return Response.json({ error: 'listing_ids is required' }, { status: 400 });
     if (!shipping?.country || !shipping?.address)
       return Response.json({ error: 'Shipping address is required' }, { status: 400 });
@@ -28,22 +79,57 @@ export default async function(req) {
       return Response.json({ error: 'Shipping company is required' }, { status: 400 });
 
     // Fetch and validate all listings
-    const listings = [];
+    const candidates = [];
     for (const id of listingIds) {
-      const l = await base44.asServiceRole.entities.MarketplaceListing.get(id);
+      const l = await base44.asServiceRole.entities.MarketplaceListing.get(id).catch(() => null);
       if (!l || l.status !== 'active') continue;
       if (l.created_by_id === user.id) continue;
-      listings.push(l);
+      candidates.push(l);
     }
-    if (listings.length === 0)
+    if (candidates.length === 0)
       return Response.json({ error: 'No valid listings to purchase' }, { status: 400 });
 
     // Verify all sellers have Stripe connected
-    const sellerIds = [...new Set(listings.map((l) => l.created_by_id))];
+    const sellerIds = [...new Set(candidates.map((l) => l.created_by_id))];
     for (const sid of sellerIds) {
       const s = await base44.asServiceRole.entities.User.get(sid);
       if (!s?.seller_stripe_account_id)
         return Response.json({ error: 'One or more sellers have not connected Stripe for payouts' }, { status: 400 });
+    }
+
+    // Create the pending order first — its id is the reservation token.
+    const order = await base44.asServiceRole.entities.Order.create({
+      buyer_name: shipping.name || '',
+      buyer_email: shipping.email || '',
+      shipping_country: shipping.country,
+      shipping_address: shipping.address,
+      shipping_city: shipping.city || '',
+      shipping_state: shipping.state || '',
+      shipping_postal_code: shipping.postal_code || '',
+      shipping_phone: shipping.phone || '',
+      shipping_company: shippingCompany,
+      total_amount: 0,
+      platform_fee_total: 0,
+      shipping_cost: 0,
+      items_count: 0,
+      status: 'pending_payment',
+      notes: body?.notes || '',
+    });
+    orderId = order.id;
+
+    // Hold each listing for this order. Cards another buyer already holds are
+    // dropped here instead of being sold twice.
+    const listings = [];
+    for (const c of candidates) {
+      const held = await reserveListing(base44, c.id, order.id);
+      if (held) {
+        listings.push(held);
+        reservedIds.push(held.id);
+      }
+    }
+    if (listings.length === 0) {
+      await base44.asServiceRole.entities.Order.update(order.id, { status: 'cancelled' });
+      return Response.json({ error: 'Those cards are no longer available' }, { status: 409 });
     }
 
     // Calculate combined shipping — all cards ship in one package.
@@ -51,7 +137,7 @@ export default async function(req) {
     const isExpress = expressCarriers.includes(shippingCompany);
     const shippingBase = isExpress ? 6.99 : 3.99;
     const shippingPerExtra = isExpress ? 0.75 : 0.50;
-    const shippingCost = listings.length > 0 ? shippingBase + (listings.length - 1) * shippingPerExtra : 0;
+    const shippingCost = shippingBase + (listings.length - 1) * shippingPerExtra;
     const shippingCents = Math.round(shippingCost * 100);
 
     // Calculate totals (all in cents). The fee is the server-side platform
@@ -67,7 +153,7 @@ export default async function(req) {
       return { listing: l, cardPrice, platformFee, itemTotal: cardPrice + platformFee };
     });
 
-    const orderItems = priced.map(({ listing: l, platformFee }) => ({
+    const orderItems = priced.map(({ listing: l }) => ({
       listing_id: l.id,
       seller_id: l.created_by_id,
       card_name: l.name,
@@ -82,23 +168,11 @@ export default async function(req) {
     }));
     totalAmount += shippingCents;
 
-    // Create pending Order
-    const order = await base44.asServiceRole.entities.Order.create({
-      buyer_name: shipping.name || '',
-      buyer_email: shipping.email || '',
-      shipping_country: shipping.country,
-      shipping_address: shipping.address,
-      shipping_city: shipping.city || '',
-      shipping_state: shipping.state || '',
-      shipping_postal_code: shipping.postal_code || '',
-      shipping_phone: shipping.phone || '',
-      shipping_company: shippingCompany,
+    await base44.asServiceRole.entities.Order.update(order.id, {
       total_amount: totalAmount / 100,
       platform_fee_total: platformFeeTotal / 100,
       shipping_cost: shippingCost,
       items_count: orderItems.length,
-      status: 'pending_payment',
-      notes: body?.notes || '',
     });
 
     // Create OrderItems (bulk — one call instead of N)
@@ -112,6 +186,7 @@ export default async function(req) {
     const origin = req.headers.get('X-Base44-App-Url');
     if (!origin) {
       await base44.asServiceRole.entities.Order.update(order.id, { status: 'cancelled' });
+      await releaseListings(base44, reservedIds, order.id);
       return Response.json({ error: 'Missing app URL header — cannot create checkout' }, { status: 500 });
     }
 
@@ -157,6 +232,7 @@ export default async function(req) {
       const err = await res.json();
       console.error('Stripe checkout create error:', err);
       await base44.asServiceRole.entities.Order.update(order.id, { status: 'cancelled' });
+      await releaseListings(base44, reservedIds, order.id);
       return Response.json({ error: err.error?.message || 'Failed to create checkout session' }, { status: 400 });
     }
 
@@ -166,6 +242,15 @@ export default async function(req) {
     return Response.json({ url: session.url, session_id: session.id, order_id: order.id });
   } catch (error) {
     console.error('createMarketplaceCheckout error:', error);
+    // Never leave a card held by a checkout that failed to start.
+    if (orderId && reservedIds.length > 0) {
+      try {
+        await base44.asServiceRole.entities.Order.update(orderId, { status: 'cancelled' });
+      } catch (e) {
+        console.error('cancel order failed', orderId, e?.message);
+      }
+      await releaseListings(base44, reservedIds, orderId);
+    }
     return Response.json({ error: error.message }, { status: 500 });
   }
 }
