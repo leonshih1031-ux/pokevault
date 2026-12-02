@@ -41,22 +41,13 @@ export default function ChatWindow({ conversation, me, onBack }) {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // Sender identity and recipient are set server-side from the signed-in user
+  // and the stored conversation, so message metadata cannot be forged.
   const send = async (text, image_url) => {
-    await base44.entities.Message.create({
+    await base44.functions.invoke("sendChatMessage", {
       conversation_id: conversation.id,
-      sender_id: me.id,
-      sender_name: me.full_name || me.email,
-      recipient_id: other.id,
-      text, image_url,
-      listing_id: conversation.listing_id,
-      read: false,
-    });
-    const isBuyer = me.id === conversation.buyer_id;
-    await base44.entities.Conversation.update(conversation.id, {
-      last_message: image_url && !text ? "📷 Photo" : text,
-      last_message_date: new Date().toISOString(),
-      last_sender_id: me.id,
-      [isBuyer ? "seller_unread" : "buyer_unread"]: (conversation[isBuyer ? "seller_unread" : "buyer_unread"] || 0) + 1,
+      text,
+      image_url,
     });
   };
 

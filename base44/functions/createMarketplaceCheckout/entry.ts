@@ -7,6 +7,7 @@
 // Output: { url: string, session_id: string, order_id: string }
 
 import { createClientFromRequest } from 'npm:@base44/sdk@0.8.40';
+import { PLATFORM_FEE_PERCENT, toCents, platformFeeCents } from '../../shared/marketplaceFees.ts';
 
 export default async function(req) {
   try {
@@ -53,29 +54,32 @@ export default async function(req) {
     const shippingCost = listings.length > 0 ? shippingBase + (listings.length - 1) * shippingPerExtra : 0;
     const shippingCents = Math.round(shippingCost * 100);
 
-    // Calculate totals (all in cents)
+    // Calculate totals (all in cents). The fee is the server-side platform
+    // constant — a listing's own platform_fee field is client-writable and is
+    // never used for money math.
     let totalAmount = 0;
     let platformFeeTotal = 0;
-    const orderItems = listings.map((l) => {
-      const feePercent = l.platform_fee || 3;
-      const cardPrice = Math.round((l.asking_price || 0) * 100);
-      const platformFee = Math.round((cardPrice * feePercent) / 100);
+    const priced = listings.map((l) => {
+      const cardPrice = toCents(l.asking_price);
+      const platformFee = platformFeeCents(cardPrice);
       totalAmount += cardPrice + platformFee;
       platformFeeTotal += platformFee;
-      return {
-        listing_id: l.id,
-        seller_id: l.created_by_id,
-        card_name: l.name,
-        card_image: l.image_small || l.image_large,
-        set_name: l.set_name,
-        number: l.number,
-        asking_price: l.asking_price,
-        platform_fee: feePercent,
-        condition: l.condition,
-        variant: l.variant,
-        status: 'preparing',
-      };
+      return { listing: l, cardPrice, platformFee, itemTotal: cardPrice + platformFee };
     });
+
+    const orderItems = priced.map(({ listing: l, platformFee }) => ({
+      listing_id: l.id,
+      seller_id: l.created_by_id,
+      card_name: l.name,
+      card_image: l.image_small || l.image_large,
+      set_name: l.set_name,
+      number: l.number,
+      asking_price: l.asking_price,
+      platform_fee: PLATFORM_FEE_PERCENT,
+      condition: l.condition,
+      variant: l.variant,
+      status: 'preparing',
+    }));
     totalAmount += shippingCents;
 
     // Create pending Order
@@ -116,11 +120,7 @@ export default async function(req) {
     params.append('payment_method_types[0]', 'card');
     params.append('payment_intent_data[transfer_group]', order.id);
 
-    listings.forEach((l, i) => {
-      const feePercent = l.platform_fee || 3;
-      const cardPrice = Math.round((l.asking_price || 0) * 100);
-      const platformFee = Math.round((cardPrice * feePercent) / 100);
-      const itemTotal = cardPrice + platformFee;
+    priced.forEach(({ listing: l, itemTotal }, i) => {
       params.append(`line_items[${i}][quantity]`, '1');
       params.append(`line_items[${i}][price_data][currency]`, 'usd');
       params.append(`line_items[${i}][price_data][unit_amount]`, String(itemTotal));

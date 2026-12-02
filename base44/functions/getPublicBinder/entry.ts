@@ -18,7 +18,6 @@ export default async function(req) {
 
     const qty = cards.reduce((s, c) => s + (c.quantity || 1), 0);
     const value = cards.reduce((s, c) => s + (c.current_price || 0) * (c.quantity || 1), 0);
-    const cost = cards.reduce((s, c) => s + (c.purchase_price || 0) * (c.quantity || 1), 0);
     const uniqueSets = new Set(cards.map((c) => c.set_id).filter(Boolean)).size;
     const top = [...cards]
       .map((c) => ({ name: c.name, value: (c.current_price || 0) * (c.quantity || 1), image_small: c.image_small, rarity: c.rarity }))
@@ -32,7 +31,7 @@ export default async function(req) {
         image_small: c.image_small, image_large: c.image_large, rarity: c.rarity,
         quantity: c.quantity, condition: c.condition, current_price: c.current_price
       })),
-      stats: { qty, value, cost, uniqueSets, top }
+      stats: { qty, value, uniqueSets, top }
     });
   } catch (error) {
     return Response.json({ error: error.message }, { status: 500 });

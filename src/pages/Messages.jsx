@@ -40,30 +40,13 @@ export default function Messages() {
     }
   }, [me, searchParams]);
 
+  // The conversation is created server-side so buyer/seller names and listing
+  // details come from the real records instead of client-supplied values.
   const startConversation = async (listingId) => {
     try {
-      const listing = await base44.entities.MarketplaceListing.get(listingId);
-      const sellerId = listing.created_by_id;
-      let sellerName = "Seller";
-      try {
-        const seller = await base44.entities.User.get(sellerId);
-        sellerName = seller?.full_name || seller?.email || "Seller";
-      } catch {}
-      const existing = await base44.entities.Conversation.filter({ buyer_id: me.id, seller_id: sellerId, listing_id: listingId });
-      if (existing.length) {
-        setActiveId(existing[0].id);
-      } else {
-        const conv = await base44.entities.Conversation.create({
-          listing_id: listingId,
-          listing_name: listing.name,
-          listing_image: listing.image_small,
-          listing_price: listing.asking_price,
-          seller_id: sellerId,
-          seller_name: sellerName,
-          buyer_id: me.id,
-          buyer_name: me.full_name || me.email,
-        });
-        setActiveId(conv.id);
+      const res = await base44.functions.invoke("startChatConversation", { listing_id: listingId });
+      if (res.data?.conversation_id) {
+        setActiveId(res.data.conversation_id);
         loadConversations();
       }
       setSearchParams({});

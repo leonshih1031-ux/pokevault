@@ -22,13 +22,10 @@ export default function VerifyScanDialog({ open, onOpenChange, listing, onShareR
     try {
       const { file_uri } = await base44.integrations.Core.UploadPrivateFile({ file });
       const file_url = file_uri;
+      // Only the listing id is sent: the server loads the listing details itself.
       const res = await base44.functions.invoke("verifyCardScan", {
         file_url,
-        listing_name: listing?.name,
-        listing_set: listing?.set_name,
-        listing_number: listing?.number,
-        listing_rarity: listing?.rarity,
-        listing_condition: listing?.condition,
+        listing_id: listing?.id,
       });
       setResult(res.data?.verification);
     } catch {

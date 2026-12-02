@@ -5,6 +5,7 @@
 // Endpoint: https://free-pokevault-collect-pro.base44.app/functions/stripeWebhook
 
 import { createClientFromRequest } from 'npm:@base44/sdk@0.8.40';
+import { toCents, platformFeeCents } from '../../shared/marketplaceFees.ts';
 
 async function verifyWebhookSignature(body, signatureHeader, secret) {
   const parts = signatureHeader.split(',');
@@ -63,8 +64,10 @@ export default async function(req) {
       const orderItems = await base44.asServiceRole.entities.OrderItem.filter({ order_id: orderId });
       const sellerTotals = {};
       for (const item of orderItems) {
-        const cardPrice = Math.round((item.asking_price || 0) * 100);
-        const platformFee = Math.round((cardPrice * (item.platform_fee || 3)) / 100);
+        // Fee comes from the server-side constant, never from the stored
+        // per-item value, so a seller can never be paid more than was charged.
+        const cardPrice = toCents(item.asking_price);
+        const platformFee = platformFeeCents(cardPrice);
         const sellerGets = cardPrice - platformFee;
         sellerTotals[item.seller_id] = (sellerTotals[item.seller_id] || 0) + sellerGets;
       }
