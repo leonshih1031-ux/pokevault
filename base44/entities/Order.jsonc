@@ -69,9 +69,23 @@
     "shipping_address"
   ],
   "rls": {
-    "read": {},
     "create": {
       "created_by_id": "{{user.id}}"
+    },
+    "read": {
+      "$or": [
+        {
+          "created_by_id": "{{user.id}}"
+        },
+        {
+          "data.buyer_email": "{{user.email}}"
+        },
+        {
+          "user_condition": {
+            "role": "admin"
+          }
+        }
+      ]
     },
     "update": {
       "created_by_id": "{{user.id}}"
